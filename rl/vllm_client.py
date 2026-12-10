@@ -168,6 +168,35 @@ class VLLMClient:
             "flat_shapes": shapes,
         })
 
+    def sync_base_weights(self, model, shm_dir="/dev/shm"):
+        """FULL-RETAIN (retain_source='base'): copy the training model's BASE
+        weights into the server's engine. The weights travel as one safetensors
+        file in shared memory; the server loads it with the engine's own
+        load_weights and resets the prefix cache. A float64 abs-sum fingerprint
+        is compared on both sides, so a skipped or mis-mapped tensor fails loudly.
+        Returns the fingerprint."""
+        import os
+        from safetensors.torch import save_file
+        path = os.path.join(shm_dir, f"graft_base_sync_{os.getpid()}.safetensors")
+        tensors, fp = {}, 0.0
+        for name, p in model.named_parameters():
+            if "_retain" in name or "_forget" in name:
+                continue
+            fp += float(p.detach().abs().sum(dtype=torch.float64))
+            tensors[name.removeprefix("_orig_mod.")] = p.detach().to("cpu")
+        save_file(tensors, path)
+        del tensors
+        try:
+            reply = self._request({"op": "sync_base", "path": path})
+        finally:
+            if os.path.exists(path):
+                os.unlink(path)
+        srv = float(reply["abs_sum"])
+        assert abs(srv - fp) <= 1e-6 * max(abs(fp), 1.0), (
+            f"base-weight sync mismatch: trainer abs-sum {fp!r} vs server {srv!r} "
+            f"({reply.get('n')} tensors sent)")
+        return fp
+
     def generate(self, experiment_id, prompt_ids, n, temperature, max_tokens,
                  top_k=50, top_p=1.0, return_logprobs=False, detokenize=True):
         """Request generation, return (comp_texts, comp_ids, prompt_ids[, logprobs]).

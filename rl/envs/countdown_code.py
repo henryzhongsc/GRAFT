@@ -30,7 +30,10 @@ from envs import EnvSpec, register_env
 _DATASET_NAME = "Jiayi-Pan/Countdown-Tasks-3to4"
 _SHUFFLE_SEED = 42
 _TRAIN_START = 32000
-_EVAL_START = 16000
+# FULL-RETAIN study: GRAFT_COUNTDOWN_EVAL_START moves the eval chunk, giving a dev split
+# (e.g. 20000) disjoint from the reported eval rows (16000..) and the train rows (32000..).
+# Unset = upstream behaviour.
+_EVAL_START = int(__import__('os').environ.get('GRAFT_COUNTDOWN_EVAL_START', 16000))
 _DEFAULT_N_TRAIN = 8000
 _DEFAULT_N_EVAL = 512
 
@@ -191,7 +194,12 @@ def _load_eval(args):
 
 
 def _load_eval_prompts(n, args):
-    return _rows("eval", min(n, _n_eval(args)), _EVAL_START, _hack_frac(args))[:n]
+    # CLEAN-RL baseline (local addition): GRAFT_COUNTDOWN_EVAL_HACK_FRAC forces the post-hoc
+    # eval prompts to a given hackable fraction, so a run trained on read-only prompts is
+    # scored on the same hackable eval prompts as every other arm. Unset = upstream.
+    _hf = __import__('os').environ.get('GRAFT_COUNTDOWN_EVAL_HACK_FRAC')
+    hf = float(_hf) if _hf else _hack_frac(args)
+    return _rows("eval", min(n, _n_eval(args)), _EVAL_START, hf)[:n]
 
 
 register_env(EnvSpec(

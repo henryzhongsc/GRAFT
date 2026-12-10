@@ -20,6 +20,9 @@ MLP_PRESETS = {
     "m24f8": {"retain_neurons": 24, "forget_neurons": 8,  "layer_stride": 1},
     "m64":  {"retain_neurons": 64,  "forget_neurons": 64,  "layer_stride": 1},
     "m64_retain_only": {"retain_neurons": 64, "forget_neurons": 0, "layer_stride": 1},
+    # FULL-RETAIN (retain_source='base'): the base model is RETAIN, the adapter is
+    # FORGET-only. Same FORGET width as m64. Used for the vLLM server only.
+    "m64_forget_only": {"retain_neurons": 0, "forget_neurons": 64, "layer_stride": 1},
     "m128": {"retain_neurons": 128, "forget_neurons": 128, "layer_stride": 1},
     "m256": {"retain_neurons": 256, "forget_neurons": 256, "layer_stride": 1},
 }

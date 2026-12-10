@@ -408,10 +408,10 @@ class ExperimentConfig(BaseModel):
                     f"('mlp', 'none'); got adapter_type={self.adapter_type!r}. "
                     "LoRA with full-base retain requires a colocate LoRA client that "
                     "isn't implemented yet.")
-            if self.vllm_server or self.vllm_spawn:
+            if self.vllm_server:
                 raise ValueError(
-                    "retain_source='base' requires vllm_colocate (full base-weight sync). "
-                    "vllm_server/vllm_spawn do not support base-weight sync.")
+                    "retain_source='base' needs base-weight sync: use vllm_spawn "
+                    "(file-based sync, FULL-RETAIN patch) or vllm_colocate.")
         return self
 
     @model_validator(mode="after")

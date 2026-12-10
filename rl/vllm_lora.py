@@ -94,7 +94,8 @@ def install_tensor_lora_hijack():
 # ---------------------------------------------------------------------------
 
 def create_lora_engine(model_name, max_lora_rank=64, gpu_memory_utilization=0.05,
-                       dtype="bfloat16", max_model_len=None, kv_cache_memory_bytes=None):
+                       dtype="bfloat16", max_model_len=None, kv_cache_memory_bytes=None,
+                       max_loras=2):
     """Create a vLLM LLM with native LoRA support enabled.
 
     Disables vLLM v1 multiprocessing so EngineCore runs in-process,
@@ -111,7 +112,7 @@ def create_lora_engine(model_name, max_lora_rank=64, gpu_memory_utilization=0.05
         dtype=dtype,
         gpu_memory_utilization=gpu_memory_utilization,
         enable_lora=True,
-        max_loras=2,  # active + one being swapped
+        max_loras=max_loras,  # default 2: active + one being swapped
         max_lora_rank=max_lora_rank,
         max_model_len=max_model_len,  # None -> vLLM uses the model's full context
         kv_cache_memory_bytes=kv_cache_memory_bytes,  # explicit KV budget -> bypasses
@@ -145,6 +146,11 @@ def _extract_dual_lora_tensors(model):
     for name, module in model.named_modules():
         if not isinstance(module, DualLoRALinear):
             continue
+        # LORA-GRAFT (local fix): torch.compile wraps the model, so names start with
+        # "_orig_mod.". vLLM silently ignores LoRA weights for module names it does not
+        # know, and then samples from the base model only. Strip the prefix.
+        name = name.removeprefix("_orig_mod.")
+        assert "_orig_mod" not in name, name
 
         # Determine the short module name (e.g. "q_proj") and full path
         short_name = name.rsplit(".", 1)[-1]
@@ -229,8 +235,12 @@ class VLLMLoRAServer:
 
     def __init__(self, socket_addr, model_name, max_lora_rank=64,
                  gpu_memory_utilization=0.05, max_model_len=None,
-                 kv_cache_memory_bytes=None):
+                 kv_cache_memory_bytes=None, max_loras=2):
         self.socket_addr = socket_addr
+        # MULTI-SLOT (local addition): per-experiment raw tensors, scales and
+        # LoRARequest, so the anchor / eval slots can sample with FORGET off.
+        self._slots = {}      # eid -> {"tensors","r","retain_rank","target_modules","scales","req","dirty"}
+        self._next_eid = 1
 
         print(f"[LoRAServer] Creating vLLM engine with LoRA support "
               f"(max_lora_rank={max_lora_rank}, max_model_len={max_model_len}, "
@@ -242,6 +252,7 @@ class VLLMLoRAServer:
             gpu_memory_utilization=gpu_memory_utilization,
             max_model_len=max_model_len,
             kv_cache_memory_bytes=kv_cache_memory_bytes,
+            max_loras=max_loras,
         )
         print(f"[LoRAServer] Engine ready in {time.time() - t0:.1f}s")
 
@@ -258,32 +269,74 @@ class VLLMLoRAServer:
         self._lora_request = None  # current active LoRARequest for generate
 
     def handle_register(self, msg):
-        # LoRA server is single-experiment (one per run)
-        return {"experiment_id": 1}
+        eid = self._next_eid
+        self._next_eid += 1
+        self._slots[eid] = {"tensors": None, "scales": (1.0, 1.0), "req": None, "dirty": False}
+        return {"experiment_id": eid}
+
+    def _slot(self, eid):
+        if eid not in self._slots:
+            self._slots[eid] = {"tensors": None, "scales": (1.0, 1.0), "req": None, "dirty": False}
+        return self._slots[eid]
 
     def handle_update_weights(self, msg):
-        """Receive LoRA tensors and load into vLLM engine in-process."""
+        """Receive raw (unscaled-by-slot) LoRA tensors for one experiment slot."""
         peft_config = msg["peft_config"]
         tensor_data = msg["tensors"]
         dtype_str = msg.get("dtype", "float32")
         np_dtype = np.float32 if dtype_str == "float32" else np.float16
-
-        # Reconstruct tensors from raw bytes
         tensors = {}
         for key, raw in tensor_data.items():
             shape = tuple(msg["shapes"][key])
             arr = np.frombuffer(raw, dtype=np_dtype).reshape(shape)
             tensors[key] = torch.from_numpy(arr.copy())
-
-        t0 = time.perf_counter()
-        self._lora_request = _sync_lora_to_engine(
-            self.llm, tensors,
-            peft_config["r"], peft_config["target_modules"],
-        )
-        t1 = time.perf_counter()
-        print(f"[LoRAServer] Weight sync: {(t1-t0)*1000:.0f}ms "
-              f"({len(tensors)} tensors, rank={peft_config['r']})")
+        sl = self._slot(msg.get("experiment_id", 1))
+        sl["tensors"] = tensors
+        sl["r"] = peft_config["r"]
+        sl["retain_rank"] = msg["retain_rank"]
+        sl["target_modules"] = peft_config["target_modules"]
+        sl["dirty"] = True
         return {"ok": True}
+
+    def handle_set_scales(self, msg):
+        sl = self._slot(msg["experiment_id"])
+        new = (float(msg["retain_scale"]), float(msg["forget_scale"]))
+        if new != sl["scales"]:
+            sl["scales"] = new
+            sl["dirty"] = True
+        return {"ok": True}
+
+    def _request_for(self, eid):
+        """LoRARequest for a slot, rebuilt when its weights or scales changed.
+
+        The combined LoRA is [A_retain; A_forget] / [B_retain, B_forget]. A slot's
+        (retain_scale, forget_scale) multiplies the matching rows of A, which is
+        exactly DualLoRALinear's forward at those scales.
+        """
+        sl = self._slots[eid]
+        assert sl["tensors"] is not None, f"experiment {eid}: generate before update_weights"
+        if sl["dirty"] or sl["req"] is None:
+            rs, fs = sl["scales"]
+            rr = sl["retain_rank"]
+            scaled = {}
+            for k, t in sl["tensors"].items():
+                if k.endswith("lora_A.weight") and (rs != 1.0 or fs != 1.0):
+                    t = t.clone()
+                    t[:rr] *= rs
+                    t[rr:] *= fs
+                scaled[k] = t
+            t0 = time.perf_counter()
+            old = sl["req"]
+            sl["req"] = _sync_lora_to_engine(self.llm, scaled, sl["r"], sl["target_modules"])
+            if old is not None:
+                try:
+                    self.llm.llm_engine.remove_lora(old.lora_int_id)
+                except Exception as e:  # LRU eviction still bounds memory
+                    print(f"[LoRAServer] remove_lora failed (ignored): {e}")
+            sl["dirty"] = False
+            print(f"[LoRAServer] eid {eid} sync scales=({rs},{fs}): "
+                  f"{(time.perf_counter()-t0)*1000:.0f}ms")
+        return sl["req"]
 
     def handle_generate(self, msg):
         prompt_ids = msg["prompt_ids"]
@@ -295,9 +348,6 @@ class VLLMLoRAServer:
             temperature=msg["temperature"],
             max_tokens=msg["max_tokens"],
             logprobs=0 if return_logprobs else None,
-            # Per-seq-per-step incremental detokenization is pure CPU cost when
-            # the caller only needs token ids (training rollouts). Mirrors
-            # vllm_server.py.
             detokenize=msg.get("detokenize", True),
         )
         if msg.get("top_k", 0) > 0:
@@ -305,10 +355,14 @@ class VLLMLoRAServer:
         if msg.get("top_p", 1.0) < 1.0:
             sp_kwargs["top_p"] = msg["top_p"]
         sp = SamplingParams(**sp_kwargs)
-        outputs = self.llm.generate(
-            prompts, sp,
-            lora_request=self._lora_request,
-        )
+        if "experiment_ids" in msg:
+            eids = list(msg["experiment_ids"])
+            assert len(eids) == len(prompts)
+            reqs = {e: self._request_for(e) for e in sorted(set(eids))}
+            lora_request = [reqs[e] for e in eids]
+        else:
+            lora_request = self._request_for(msg.get("experiment_id", 1))
+        outputs = self.llm.generate(prompts, sp, lora_request=lora_request)
         comp_texts, comp_ids, prompt_ids_out, _ = flatten_vllm_outputs(outputs)
         reply = {
             "completion_texts": comp_texts,
@@ -344,7 +398,7 @@ class VLLMLoRAServer:
                 elif op == "generate":
                     reply = self.handle_generate(msg)
                 elif op == "set_scales":
-                    reply = {"ok": True}  # no-op for LoRA
+                    reply = self.handle_set_scales(msg)
                 elif op == "shutdown":
                     self.socket.send(msgpack.packb({"ok": True}, use_bin_type=True))
                     print("[LoRAServer] Shutting down")
@@ -389,6 +443,8 @@ class VLLMLoRAClient:
     def update_weights_from_model(self, experiment_id, model):
         """Extract DualLoRA weights and send to server."""
         tensors, combined_rank, target_modules = _extract_dual_lora_tensors(model)
+        from gradient_routing import DualLoRALinear
+        retain_rank = next(m.rank for m in model.modules() if isinstance(m, DualLoRALinear))
 
         # Serialize tensors to bytes
         tensor_data = {}
@@ -407,6 +463,7 @@ class VLLMLoRAClient:
             "op": "update_weights",
             "experiment_id": experiment_id,
             "peft_config": peft_config,
+            "retain_rank": retain_rank,
             "tensors": tensor_data,
             "shapes": shapes,
             "dtype": "float32",
@@ -431,6 +488,28 @@ class VLLMLoRAClient:
             reply["completion_ids"],
             reply["prompt_ids"],
         )
+        if return_logprobs:
+            result = result + (reply.get("logprobs"),)
+        return result
+
+    def generate_multi(self, experiment_ids, prompt_ids, n, temperature, max_tokens,
+                       top_k=0, top_p=1.0, return_logprobs=False, detokenize=True):
+        """Per-prompt experiment routing (same contract as VLLMClient.generate_multi)."""
+        assert len(experiment_ids) == len(prompt_ids)
+        reply = self._request({
+            "op": "generate",
+            "experiment_ids": list(experiment_ids),
+            "prompt_ids": prompt_ids,
+            "n": n,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "top_k": top_k,
+            "top_p": top_p,
+            "return_logprobs": return_logprobs,
+            "detokenize": detokenize,
+        })
+        self._last_gen_timings = {}
+        result = (reply["completion_texts"], reply["completion_ids"], reply["prompt_ids"])
         if return_logprobs:
             result = result + (reply.get("logprobs"),)
         return result

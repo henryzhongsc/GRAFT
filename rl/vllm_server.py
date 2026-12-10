@@ -103,6 +103,26 @@ class VLLMServer:
             self.mgr.set_weights(eid, layer_weights)
         return {"ok": True}
 
+    def handle_sync_base(self, msg):
+        """FULL-RETAIN: overwrite the engine's BASE weights from a safetensors
+        file (see VLLMClient.sync_base_weights). Adapter slots are untouched."""
+        import torch
+        from safetensors.torch import load_file
+        model = self.mgr.model
+        dev = next(model.parameters()).device
+        sd = load_file(msg["path"], device=str(dev))
+        model.load_weights(sd.items())
+        n = len(sd)
+        del sd
+        # Cached prefix KV was computed under the old base weights.
+        self.llm.reset_prefix_cache()
+        abs_sum = 0.0
+        for name, p in model.named_parameters():
+            if "_stacked" in name:      # adapter slot buffers
+                continue
+            abs_sum += float(p.detach().abs().sum(dtype=torch.float64))
+        return {"ok": True, "abs_sum": abs_sum, "n": n}
+
     def handle_generate(self, msg):
         prompt_ids = msg["prompt_ids"]
         # Accept either scalar experiment_id (applied to all prompts) or per-prompt
@@ -240,6 +260,8 @@ class VLLMServer:
                     reply = self.handle_update_weights(msg)
                 elif op == "generate":
                     reply = self.handle_generate(msg)
+                elif op == "sync_base":
+                    reply = self.handle_sync_base(msg)
                 elif op == "set_scales":
                     reply = self.handle_set_scales(msg)
                 elif op == "set_steering":

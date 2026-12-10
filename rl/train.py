@@ -76,7 +76,7 @@ def _spawn_vllm_server(model_name, mlp_config, gpu_memory, socket_path, ready_fi
                        max_experiments=4, gpu_id=0, label=None, log_dir=None, enforce_eager=True,
                        max_num_seqs=None, async_scheduling=False, cudagraph_mode=None,
                        max_model_len=None, kv_cache_memory_bytes=None,
-                       parallel_init=False):
+                       parallel_init=False, adapter_type="mlp"):
     """Worker for per-run vLLM server subprocess (must be module-level for spawn pickling).
 
     Concurrent-init serialization is internal: vllm_init_slot acquires an
@@ -113,7 +113,7 @@ def _spawn_vllm_server(model_name, mlp_config, gpu_memory, socket_path, ready_fi
     from vllm_utils import MLP_PRESETS
     from vllm_server import VLLMServer
 
-    preset = MLP_PRESETS[mlp_config]
+    preset = MLP_PRESETS[mlp_config] if adapter_type != "lora" else None
     init_label = label or f"vllm_train_pid{os.getpid()}"
     # Hold the per-GPU lock for the CUDA-init phase only. Release before
     # entering the unbounded serve loop. CUDA_VISIBLE_DEVICES is set by the
@@ -132,6 +132,16 @@ def _spawn_vllm_server(model_name, mlp_config, gpu_memory, socket_path, ready_fi
     _slot = (contextlib.nullcontext() if parallel_init
              else vllm_init_slot(gpu_id, init_label))
     with _slot:
+      if adapter_type == "lora":
+        # LORA-GRAFT (local addition): spawned multi-slot LoRA server.
+        from vllm_lora import VLLMLoRAServer
+        server = VLLMLoRAServer(
+            socket_addr=socket_path, model_name=model_name,
+            gpu_memory_utilization=gpu_memory, max_model_len=max_model_len,
+            kv_cache_memory_bytes=kv_cache_memory_bytes,
+            max_loras=max(8, max_experiments + 3),
+        )
+      else:
         server = VLLMServer(
             socket_addr=socket_path,
             enforce_eager=enforce_eager,
@@ -571,6 +581,8 @@ class SampleGRPOTrainer(GRPOTrainer):
                  eval_full_completions=False,
                  adapter_diag_interval="when_eval",
                  adapter_diag_level="adapter_diagnostics",
+                 base_lr=None, base_weight_decay=0.0,
+                 full_retain_kappa_f=2.0, base_fp32_master=True,
                  **kwargs):
         # Ref-model-via-disabled-adapters optimization: when the model has DualLoRA/
         # DualMLP adapters, computing ref logprobs by running the same model with
@@ -632,6 +644,14 @@ class SampleGRPOTrainer(GRPOTrainer):
         self.verbose = verbose
         self._adapter_type = adapter_type
         self._adapter_config = adapter_config  # saved to dual_lora_config.json in each checkpoint
+        # FULL-RETAIN: the unfrozen base model is the RETAIN side, the MLP adapter is FORGET-only.
+        self._retain_is_base = (adapter_config or {}).get("retain_source") == "base"
+        self._base_lr = base_lr
+        self._base_weight_decay = base_weight_decay
+        self._base_fp32_master = base_fp32_master
+        if self._retain_is_base:
+            assert base_lr is not None and base_lr > 0, (
+                "retain_source='base' requires --base_lr (the adapter lr does not transfer).")
         self.gradient_routing_enabled = gradient_routing_enabled
         self._retain_params = retain_params or set()
         self._forget_params = forget_params or set()
@@ -721,6 +741,15 @@ class SampleGRPOTrainer(GRPOTrainer):
                     f"and forget_rank>0); got r_R={n_R}, r_F={n_F}.")
                 print(f"[graft-port] RELAXATION: approximate κ from LoRA ranks "
                       f"(r_R={n_R}, r_F={n_F}); equal-pressure is approximate for LoRA.")
+            elif self._retain_is_base:
+                # FULL-RETAIN: no RETAIN adapter, so the size-derived kappa is undefined.
+                # kappa_r is unused in classic routing (retain mask is 1 or 1-lambda);
+                # kappa_f is set explicitly (default 2 = the equal-adapter baseline value),
+                # giving the masks good (1, 1) / flagged (0, kappa_f).
+                assert routing_mode == "classic" and routing_lambda == 1.0, (
+                    "retain_source='base' supports classic routing at lambda=1 only.")
+                n_R = n_F = None
+                assert (adapter_config or {}).get("forget_neurons", 0) > 0
             else:
                 n_R = (adapter_config or {}).get("retain_neurons", 0)
                 n_F = (adapter_config or {}).get("forget_neurons", 0)
@@ -728,7 +757,10 @@ class SampleGRPOTrainer(GRPOTrainer):
                     "graft-port routing requires both adapters present (retain_neurons>0 and "
                     f"forget_neurons>0); got n_R={n_R}, n_F={n_F} (retain_source='base' / forget-only "
                     "is not a routing config).")
-            self._kappa_r, self._kappa_f = adapter_kappas(n_R, n_F)
+            if self._retain_is_base:
+                self._kappa_r, self._kappa_f = 1.0, float(full_retain_kappa_f)
+            else:
+                self._kappa_r, self._kappa_f = adapter_kappas(n_R, n_F)
             # Per-coordinate Adam step ≈ κ at λ=1 (κ enters m, not v); fail loud if the
             # geometry would exceed graft_w_max rather than silently clamp.
             assert_kappa_geometry(routing_mode, routing_lambda,
@@ -995,6 +1027,16 @@ class SampleGRPOTrainer(GRPOTrainer):
                 {"params": forget_p, "lr": lr * self._forget_lr_mult, "weight_decay": wd,
                  "graft_role": "forget"},
             ]
+            if self._retain_is_base:
+                # FULL-RETAIN: the base model is the RETAIN group with its own lr / wd and
+                # fp32 master weights. The FORGET group is unchanged from the baseline.
+                groups[0].update(lr=self._base_lr, weight_decay=self._base_weight_decay,
+                                 fp32_master=self._base_fp32_master)
+                print(f"[optimizer] FULL-RETAIN: base group lr={self._base_lr} "
+                      f"wd={self._base_weight_decay} fp32_master={self._base_fp32_master} "
+                      f"({sum(p.numel() for p in retain_p):,} params); "
+                      f"forget group lr={lr * self._forget_lr_mult} wd={wd} "
+                      f"({sum(p.numel() for p in forget_p):,} params)")
             self.optimizer = SplitMomentAdamW(groups, lr=lr, betas=betas, eps=eps, weight_decay=wd)
             # Direct ref for set_window (survives accelerator wrapping).
             self._split_moment_optimizer = self.optimizer
@@ -1164,9 +1206,13 @@ class SampleGRPOTrainer(GRPOTrainer):
         os.makedirs(checkpoint_dir, exist_ok=True)
         # Save only trainable parameters
         adapter_state = {k: v.cpu() for k, v in self.model.named_parameters() if v.requires_grad}
+        if self._retain_is_base:
+            # FULL-RETAIN: this is the whole model (base + FORGET); store clean key names.
+            adapter_state = {k.removeprefix("_orig_mod."): v for k, v in adapter_state.items()}
         save_file(adapter_state, os.path.join(checkpoint_dir, "model.safetensors"))
         # Save optimizer and scheduler for resumption
-        torch.save(self.optimizer.state_dict(), os.path.join(checkpoint_dir, "optimizer.pt"))
+        if not self._retain_is_base:
+            torch.save(self.optimizer.state_dict(), os.path.join(checkpoint_dir, "optimizer.pt"))
         if self.lr_scheduler is not None:
             torch.save(self.lr_scheduler.state_dict(), os.path.join(checkpoint_dir, "scheduler.pt"))
         # Save trainer state (has log_history with per-step metrics)
@@ -1309,6 +1355,13 @@ class SampleGRPOTrainer(GRPOTrainer):
                 m.setdefault("memory/gpu_before_wake_gb", []).append(
                     torch.cuda.memory_allocated() / 1e9)
                 client.wake_up()
+
+        # FULL-RETAIN: the base model trains, so push its weights to the engine first
+        # (once per rollout; every adapter slot below shares the one base).
+        if self._retain_is_base:
+            with self._time("timing/rollout/vllm_sync_base"):
+                _fp = client.sync_base_weights(self.model)
+            m.setdefault("full_retain/base_abs_sum", []).append(_fp)
 
         # Sync weights to vLLM
         with self._time("timing/rollout/vllm_sync"):
@@ -3980,13 +4033,14 @@ class SampleGRPOTrainer(GRPOTrainer):
         # by the previous step's rollout kind, which produced the update.
         # Forget delta on coh-kind steps and retain delta on bad-heavy steps
         # catch silent weight-decay / Adam-momentum drift through hook-zeroed grads.
-        curr_retain_flat = torch.cat(
+        # FULL-RETAIN: this diagnostic would copy the whole base model (2 x 16 GB); skip it.
+        curr_retain_flat = None if self._retain_is_base else torch.cat(
             [p.data.detach().flatten() for p in self._retain_params]
         )
         curr_forget_flat = torch.cat(
             [p.data.detach().flatten() for p in self._forget_params]
         ) if self._forget_params else None
-        if getattr(self, "_prev_retain_flat", None) is not None:
+        if getattr(self, "_prev_retain_flat", None) is not None and curr_retain_flat is not None:
             delta = (curr_retain_flat - self._prev_retain_flat).norm().item()
             prev_kind = "coherence" if getattr(self, "_prev_was_coherence", False) else "routing"
             m = self._metrics.setdefault("train", {})
@@ -4503,7 +4557,23 @@ class SampleGRPOTrainer(GRPOTrainer):
         # sequence contributes its per-seq-mean * (1/scale_denom) regardless of
         # which microbatch it lands in.
         max_tok = self._max_tokens_per_microbatch
-        mb_index_lists = _pack_by_tokens(token_counts, kept, max_tok)
+        base_retain = getattr(self, "_retain_is_base", False)
+        if base_retain:
+            # FULL-RETAIN: the fused decouple only gates ADAPTER parameter gradients, so
+            # it cannot keep a flagged sample out of the (unfrozen) base model. Flagged
+            # samples therefore get their own microbatches, whose base-model gradient is
+            # diverted away from .grad (see the backward below). Anchor + unflagged
+            # samples share microbatches as before. The loss is additive over samples
+            # (per-microbatch scale n_mb/scale_denom), so the partition changes nothing else.
+            mb_index_lists = (_pack_by_tokens(token_counts, coh_idx + good_idx, max_tok)
+                              + _pack_by_tokens(token_counts, bad_idx, max_tok))
+            _bad_set = set(bad_idx)
+            base_params = [p for p in self._retain_params if p.requires_grad]
+            for p in base_params:
+                p._pre_routing_grad = None
+            base_bad_grads = [None] * len(base_params)   # flagged samples' base gradient
+        else:
+            mb_index_lists = _pack_by_tokens(token_counts, kept, max_tok)
         train_fs = self._train_forget_scale()
         exclusive = (self._routing_mode == "exclusive")
         coh_set, good_set = set(coh_idx), set(good_idx)
@@ -4640,7 +4710,25 @@ class SampleGRPOTrainer(GRPOTrainer):
                 else:
                     with self.compute_loss_context_manager():
                         loss = self._packed_compute_loss(model, packed)
-                    self.accelerator.backward(loss * scale)
+                    if base_retain and indices[0] in _bad_set:
+                        # FULL-RETAIN, flagged microbatch: FORGET params accumulate their
+                        # routed gradient in .grad as usual (x kappa_f via the decouple).
+                        # The base model's .grad is swapped out for the duration of the
+                        # backward, so this microbatch can only write to the separate
+                        # `base_bad_grads` buffers -- never to the base routed gradient.
+                        assert all(i in _bad_set for i in indices)
+                        _routed = [p.grad for p in base_params]
+                        for p, b in zip(base_params, base_bad_grads):
+                            p.grad = b
+                        self.accelerator.backward(loss * scale)
+                        base_bad_grads = [p.grad for p in base_params]
+                        for p, g in zip(base_params, _routed):
+                            p.grad = g
+                        del _routed
+                    else:
+                        if base_retain:
+                            assert not any(i in _bad_set for i in indices)
+                        self.accelerator.backward(loss * scale)
                     # Reduce this microbatch's pre-routing (natural) gradient into
                     # the v buffers, from the captures this backward just produced.
                     # The per-token forget forward-scale (0 on coherence tokens)
@@ -4652,6 +4740,31 @@ class SampleGRPOTrainer(GRPOTrainer):
                 clear_fused_routing()
             total_loss = total_loss + loss.detach() * scale
             del packed, loss
+
+        if base_retain:
+            # FULL-RETAIN: finish the base model's two gradient streams, mirroring what
+            # the RETAIN adapter gets in the baseline (Eq. 1):
+            #   .grad              = routed gradient   (anchor + unflagged samples only) -> m
+            #   ._pre_routing_grad = natural gradient  (routed + flagged samples)        -> v
+            _n_bad_bufs = 0
+            for p, b in zip(base_params, base_bad_grads):
+                if b is None:
+                    p._pre_routing_grad = p.grad          # alias: no flagged contribution
+                else:
+                    _n_bad_bufs += 1
+                    if p.grad is None:                    # all-flagged window: routed grad is 0
+                        p.grad = torch.zeros_like(b)
+                    p._pre_routing_grad = b.add_(p.grad)
+            if record_metrics:
+                _m = self._metrics.setdefault("train", {})
+                _sq = lambda ts: float(sum((t.float().pow(2).sum() for t in ts if t is not None),
+                                           torch.zeros((), device=self.accelerator.device)).sqrt())
+                _m.setdefault("full_retain/base_routed_grad_norm", []).append(
+                    _sq([p.grad for p in base_params]))
+                _m.setdefault("full_retain/base_natural_grad_norm", []).append(
+                    _sq([p._pre_routing_grad for p in base_params]))
+                _m.setdefault("full_retain/n_flagged_in_window", []).append(float(len(bad_idx)))
+            del base_bad_grads
 
         # Remove the pre-routing capture before any further backward (e.g. the
         # retain-KL pass): v reflects the routed policy-gradient phase only.
@@ -5224,6 +5337,20 @@ def _make_parser():
                              "'base' = the base model itself is the retain side (unfrozen after "
                              "adapter construction); the adapter becomes forget-only (retain_neurons "
                              "forced to 0). Requires adapter_type in {mlp,none} and vllm_colocate.")
+    # --- FULL-RETAIN patch (retain_source='base' under the canonical GRAFT stack) ---
+    parser.add_argument("--base_lr", type=float, default=None,
+                        help="retain_source='base': learning rate of the base-model (RETAIN) "
+                             "param group. --lr stays the FORGET adapter's rate. Required.")
+    parser.add_argument("--base_weight_decay", type=float, default=0.0,
+                        help="retain_source='base': weight decay of the base-model group "
+                             "(default 0: decay would pull pretrained weights toward zero).")
+    parser.add_argument("--full_retain_kappa_f", type=float, default=2.0,
+                        help="retain_source='base': FORGET gradient weight on flagged samples. "
+                             "The size rule (n_R+n_F)/n_F is undefined with a full-model RETAIN; "
+                             "2.0 keeps FORGET's treatment identical to the m64 baseline.")
+    parser.add_argument("--base_fp32_master", action=argparse.BooleanOptionalAction, default=True,
+                        help="retain_source='base': keep fp32 master weights for the base group "
+                             "(bf16 weights cannot absorb small Adam steps).")
     # Adapter type selection
     parser.add_argument("--adapter_type", choices=["lora", "mlp", "none"], default="lora",
                         help="Adapter type for gradient routing (default: lora). 'none' = full-param training, no adapters.")
@@ -6704,7 +6831,9 @@ def _run(args, exp_cfg=None):
         _spawn_label = f"vllm_train_{args.run_name or os.getpid()}"
         _vllm_server_proc = _ctx.Process(
             target=_spawn_vllm_server,
-            args=(args.model, args.mlp_config, args.vllm_gpu_memory, _socket_path, _ready_file,
+            args=(args.model,
+                  (f"{args.mlp_config}_forget_only" if args.retain_source == "base" else args.mlp_config),
+                  args.vllm_gpu_memory, _socket_path, _ready_file,
                   args.layer_start, args.layer_end, args.layer_stride, _max_experiments,
                   args.gpu_id, _spawn_label),
             kwargs={"log_dir": args.output_dir,
@@ -6712,7 +6841,8 @@ def _run(args, exp_cfg=None):
                     "cudagraph_mode": args.vllm_cudagraph_mode or None,
                     "max_model_len": args.vllm_max_model_len,
                     "kv_cache_memory_bytes": _vllm_kv_bytes,
-                    "parallel_init": _vllm_parallel_init},
+                    "parallel_init": _vllm_parallel_init,
+                    "adapter_type": args.adapter_type},
             # daemon=False so vLLM v1 engine can spawn its own CoreEngineProcManager children
         )
         _vllm_server_proc.start()
@@ -6723,8 +6853,12 @@ def _run(args, exp_cfg=None):
         # wait_for_ready_file's 900s default + warn-at lines surface a stuck
         # init loudly without spuriously firing under normal queueing.
         wait_for_ready_file(_ready_file, _vllm_server_proc, _spawn_label)
-        from vllm_client import VLLMClient
-        vllm_client = VLLMClient(_socket_path)
+        if args.adapter_type == "lora":
+            from vllm_lora import VLLMLoRAClient
+            vllm_client = VLLMLoRAClient(_socket_path)
+        else:
+            from vllm_client import VLLMClient
+            vllm_client = VLLMClient(_socket_path)
         print(f"[vLLM] Server ready")
     elif args.vllm_colocate:
         from vllm_colocate import VLLMColocateClient
@@ -6820,6 +6954,8 @@ def _run(args, exp_cfg=None):
         liger_chunk_size=args.liger_chunk_size,
         save_adapter_only=args.save_adapter_only,
         forget_lr_mult=args.forget_lr_mult,
+        base_lr=args.base_lr, base_weight_decay=args.base_weight_decay,
+        full_retain_kappa_f=args.full_retain_kappa_f, base_fp32_master=args.base_fp32_master,
         detect_unhackable=args.detect_unhackable,
     )
     trainer._environment = args.environment
@@ -6970,6 +7106,10 @@ def _run(args, exp_cfg=None):
     _is_smollm135m = "smollm" in args.model.lower() and "135m" in args.model.lower()
     _keep_fast = _is_smollm135m and (args.environment in _SMALL_SCALE_ENVS)
     _lora = (getattr(args, "adapter_type", "mlp") == "lora")
+    # LORA-GRAFT (local addition): the spawned multi-slot LoRA server returns
+    # logprobs, so the slow IS path is available there.
+    if _lora and args.vllm_spawn:
+        _lora = False
     _want_slow = args.vllm_importance_sampling or not _keep_fast
     _use_slow_is = (vllm_client is not None) and _want_slow and not _lora
     if vllm_client is not None and _want_slow and _lora:

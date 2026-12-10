@@ -598,6 +598,28 @@ def load_gradient_routing_model(model_path, base_model="SimpleStories/SimpleStor
     state_dict = _load_state_dict(model_path)
     has_lora = any("lora_A_retain" in k for k in state_dict)
     has_mlp_adapter = any("gate_retain.weight" in k for k in state_dict)
+    # FULL-RETAIN checkpoints (retain_source='base'): the whole model plus a FORGET-only
+    # MLP adapter. No gate_retain keys exist, so detect them by the saved config.
+    full_retain = bool(saved_config and saved_config.get("retain_source") == "base")
+    if full_retain:
+        from gradient_routing import apply_dual_mlp
+        model = AutoModelForCausalLM.from_pretrained(base_model)
+        model.generation_config.eos_token_id = _eos_token_id
+        apply_dual_mlp(model, retain_neurons=0,
+                       forget_neurons=saved_config["forget_neurons"],
+                       layer_start=saved_config.get("layer_start", 0.0),
+                       layer_end=saved_config.get("layer_end", 1.0),
+                       layer_stride=saved_config.get("layer_stride", 1))
+        state_dict = {k.removeprefix("_orig_mod."): v for k, v in state_dict.items()}
+        missing, unexpected = model.load_state_dict(state_dict, strict=False)
+        # Every parameter (base AND forget) must come from the checkpoint.
+        assert not missing and not unexpected, (
+            f"full-retain checkpoint mismatch: missing={missing[:3]} unexpected={unexpected[:3]}")
+        print(f"Loaded FULL-RETAIN checkpoint: {len(state_dict)} tensors "
+              f"(base model + forget adapter, forget_neurons={saved_config['forget_neurons']})")
+        model.to("cuda" if torch.cuda.is_available() else "cpu")
+        model.eval()
+        return model
 
     if not has_lora and not has_mlp_adapter:
         # Plain model checkpoint

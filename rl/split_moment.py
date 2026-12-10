@@ -48,7 +48,9 @@ def clip_pre_routing_grads_(param_groups, max_norm, total_norm):
     for group in param_groups:
         for p in group["params"]:
             b = getattr(p, "_pre_routing_grad", None)
-            if b is not None:
+            # FULL-RETAIN: a base param with no flagged contribution aliases its
+            # pre-routing grad to .grad (already clipped) -- do not scale twice.
+            if b is not None and b is not p.grad:
                 b.mul_(clip_coef)
     return clip_coef
 
@@ -133,6 +135,11 @@ class SplitMomentAdamW(AdamW):
             lr = group["lr"]
             eps = group["eps"]
             wd = group["weight_decay"]
+            # FULL-RETAIN: base-model params keep an fp32 master copy. A bf16
+            # weight cannot absorb an lr~1e-5 Adam step (it rounds to zero), so
+            # the step is applied to the master and the bf16 weight is refreshed
+            # from it. Moments stay in the param dtype, as for the adapters.
+            fp32_master = bool(group.get("fp32_master", False))
 
             for p in group["params"]:
                 g_m = p.grad  # first moment <- routed gradient
@@ -172,9 +179,14 @@ class SplitMomentAdamW(AdamW):
                 state["step"] += 1
                 t = state["step"]
 
+                master = None
+                if fp32_master:
+                    master = state.get("master")
+                    if master is None:
+                        master = state["master"] = p.detach().float().clone()
                 # AdamW: decoupled weight decay applied directly to the parameter.
                 if wd != 0:
-                    p.mul_(1.0 - lr * wd)
+                    (master if master is not None else p).mul_(1.0 - lr * wd)
 
                 exp_avg.mul_(beta1).add_(g_m, alpha=1.0 - beta1)
                 exp_avg_sq.mul_(beta2).addcmul_(g_v, g_v, value=1.0 - beta2)
@@ -202,6 +214,10 @@ class SplitMomentAdamW(AdamW):
                     mhat_abs = exp_avg.abs() / bias_correction1
                     realized = mhat_abs / denom            # PRE-clamp per-coord step / lr
                     rflat = realized.flatten().float()
+                    if rflat.numel() > 2 ** 23:
+                        # torch.quantile rejects inputs > 16M elements (base-model
+                        # tensors under FULL-RETAIN): gauge on a strided subsample.
+                        rflat = rflat[:: rflat.numel() // (2 ** 22)]
                     q = (torch.quantile(rflat, 0.999).item() if rflat.numel() > 1
                          else float(rflat.item()))
                     realized_p999 = max(realized_p999, q)
@@ -212,7 +228,13 @@ class SplitMomentAdamW(AdamW):
                         n_clamped += int(bit.sum().item())
                         n_coords += bit.numel()
                         denom = torch.maximum(denom, floor)
-                p.addcdiv_(exp_avg, denom, value=-step_size)
+                if master is not None:
+                    master.addcdiv_(exp_avg.float(), denom.float(), value=-step_size)
+                    p.copy_(master)
+                    # Free the model-sized v-source now (else it lives through the rollout).
+                    p._pre_routing_grad = None
+                else:
+                    p.addcdiv_(exp_avg, denom, value=-step_size)
 
         if w_max is not None:
             self._last_realized_max = realized_p999          # 99.9th pct (PRE-clamp)
